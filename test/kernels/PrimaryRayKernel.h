@@ -352,3 +352,53 @@ extern "C" __global__ void PrimaryRayKernel_5(
 		lights,
 		aoRadius );
 }
+
+#if HIPRT_RTIP >= 31
+extern "C" __global__ void PrimaryRayKernelDS(
+	hiprtScene			   scene,
+	uint8_t*			   image,
+	uint2				   resolution,
+	hiprtGlobalStackBuffer globalStackBuffer,
+	Camera				   camera,
+	uint32_t*			   matIndices,
+	Material*			   materials,
+	uint32_t*			   matOffsetPerInstance,
+	uint32_t*			   indices,
+	uint32_t*			   indxOffsets,
+	float3*				   normals,
+	uint32_t*			   normOffset,
+	uint32_t*			   numOfLights,
+	Light*				   lights,
+	float				   aoRadius )
+{
+	const uint32_t x	 = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t y	 = blockIdx.y * blockDim.y + threadIdx.y;
+	const uint32_t index = x + y * resolution.x;
+
+	uint32_t seed = tea<16>( x + y * resolution.x, 0 ).x;
+
+	constexpr uint32_t DsStackEntries	= hiprtDSBvhStack::StackEntries;
+	constexpr uint32_t DsStackBlockSize = ( BLOCK_SIZE + 31u ) & ~31u;
+	static_assert( DsStackBlockSize * DsStackEntries <= 16383, "DS BVH stack base must fit 14-bit field (ISA 12.5.3)" );
+	__shared__ uint32_t	  dsBvhStackData[DsStackBlockSize * DsStackEntries];
+	uint32_t			  ldsBaseDword = static_cast<uint32_t>(
+		reinterpret_cast<unsigned long long>( &dsBvhStackData[0] ) >> 2ull );
+	hiprtDSBvhStackBuffer dsBvhStackBuffer{ DsStackEntries, dsBvhStackData, ldsBaseDword };
+
+	hiprtDSBvhStack			stack( dsBvhStackBuffer );
+	hiprtEmptyInstanceStack instanceStack;
+
+	hiprtRay ray = generateRay( x, y, resolution, camera, seed, false );
+	hiprtSceneTraversalClosestCustomStack<hiprtDSBvhStack, hiprtEmptyInstanceStack> tr( scene, ray, stack, instanceStack );
+	{
+		hiprtHit hit = tr.getNextHit();
+		uint3	 color{};
+		if ( hit.hasHit() ) color = getColor<VisualizeHitDist>( scene, hit, matIndices, materials, matOffsetPerInstance );
+
+		image[index * 4 + 0] = color.x;
+		image[index * 4 + 1] = color.y;
+		image[index * 4 + 2] = color.z;
+		image[index * 4 + 3] = 255;
+	}
+}
+#endif
