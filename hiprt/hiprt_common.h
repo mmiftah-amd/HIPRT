@@ -171,6 +171,8 @@ constexpr int	IntMin = -2147483647 - 1;
 constexpr int	IntMax = 2147483647;
 
 constexpr uint32_t InvalidValue				 = ~0u;
+constexpr uint32_t DsBvhSentinel			 = 0xFFFFFFFEu;
+constexpr uint32_t DsBvhBoundary			 = 0xFFFFFFFDu;
 constexpr uint32_t FullRayMask				 = ~0u;
 constexpr uint32_t MaxBatchBuildMaxPrimCount = 512u;
 constexpr uint32_t MaxInstanceLevels		 = 4u;
@@ -412,6 +414,11 @@ using bool_constant = integral_constant<bool, _Val>;
 using true_type	 = bool_constant<true>;
 using false_type = bool_constant<false>;
 
+template <typename T>
+struct has_push8pop1 : false_type
+{
+};
+
 template <class T>
 struct is_lvalue_reference : false_type
 {
@@ -562,6 +569,7 @@ enum TraversalObjSize
 	SizeSceneTraversalCustomStack  = 176,
 	SizeGeomTraversalPrivateStack  = 400,
 	SizeSceneTraversalPrivateStack = 608,
+	SizeDSBvhStack				   = 4,
 };
 
 enum TraversalObjAlignment
@@ -573,5 +581,6 @@ enum TraversalObjAlignment
 	AlignmentGeomTraversalCustomStack	= 16,
 	AlignmentSceneTraversalCustomStack	= 16,
 	AlignmentGeomTraversalPrivateStack	= 16,
-	AlignmentSceneTraversalPrivateStack = 16
+	AlignmentSceneTraversalPrivateStack = 16,
+	AlignmentDSBvhStack					= 4
 };
