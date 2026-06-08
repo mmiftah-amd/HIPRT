@@ -172,6 +172,41 @@ class hiprtDynamicInstanceStack
 		m_impl;
 };
 
+#if HIPRT_RTIP >= 31
+/** \brief A stack using the GFX12 DS BVH stack hardware intrinsic.
+ *
+ * Uses LDS-backed hardware push8/pop1 for BVH8 traversal.
+ * Requires __shared__ memory allocated by the caller.
+ */
+class hiprtDSBvhStack_impl;
+
+class hiprtDSBvhStack
+{
+  public:
+	static constexpr uint32_t StackEntries = 24u;
+	HIPRT_DEVICE			  hiprtDSBvhStack( hiprtDSBvhStackBuffer dsBvhStackBuffer );
+	HIPRT_DEVICE ~hiprtDSBvhStack();
+	HIPRT_DEVICE uint32_t pop();
+	HIPRT_DEVICE void	  push( uint32_t val );
+	using u32x8 = unsigned int __attribute__( ( ext_vector_type( 8 ) ) );
+	HIPRT_DEVICE uint32_t push8pop1( u32x8 data, uint32_t lastNode );
+	HIPRT_DEVICE void	  pushBoundary();
+	HIPRT_DEVICE void	  resetState();
+	HIPRT_DEVICE bool	  empty() const;
+	HIPRT_DEVICE uint32_t vacancy() const;
+	HIPRT_DEVICE bool	  hasOverflowed() const;
+	HIPRT_DEVICE void	  reset();
+
+  private:
+	hiprtPimpl<hiprtDSBvhStack_impl, SizeDSBvhStack, AlignmentDSBvhStack> m_impl;
+};
+
+template <>
+struct hiprt::has_push8pop1<hiprtDSBvhStack> : hiprt::true_type
+{
+};
+#endif
+
 /** \brief A traversal object for finding the closest hit with hiprtGeometry containing triangles.
  *
  * It uses a private stack with size 64 internally.
