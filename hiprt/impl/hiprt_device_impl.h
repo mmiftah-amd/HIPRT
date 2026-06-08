@@ -246,6 +246,91 @@ HIPRT_DEVICE HIPRT_INLINE void GlobalStack<StackEntry, DynamicAssignment>::reset
 	m_sharedCount = 0u;
 }
 
+#if HIPRT_RTIP >= 31
+class DSBvhStack
+{
+  public:
+	static constexpr uint32_t Stride	   = hiprt::WarpSize;
+	static constexpr uint32_t MaxEntries   = 24u;
+	static constexpr uint32_t DsSentinel   = hiprt::DsBvhSentinel;
+	static constexpr uint32_t DsBoundary   = hiprt::DsBvhBoundary;
+	static constexpr uint32_t Inv		   = hiprt::InvalidValue;
+	static constexpr uint32_t BaseAddrMask = 0x1FFF8000u;
+	static constexpr uint32_t ValidMask	   = 0x1Fu;
+
+	using u32x2 = unsigned int __attribute__( ( ext_vector_type( 2 ) ) );
+	using u32x8 = unsigned int __attribute__( ( ext_vector_type( 8 ) ) );
+
+	HIPRT_DEVICE DSBvhStack( hiprtDSBvhStackBuffer buf )
+	{
+		const uint32_t threadIndex = threadIdx.x + threadIdx.y * blockDim.x;
+		const uint32_t waveId	   = threadIndex / Stride;
+		const uint32_t laneId	   = threadIndex % Stride;
+		uint32_t	   laneOffset  = waveId * Stride * MaxEntries + laneId;
+		uint32_t	   laneBaseDword = buf.ldsBaseDword + laneOffset;
+		m_encodedAddr = laneBaseDword << 15;
+
+		volatile uint32_t* lds = reinterpret_cast<uint32_t*>( buf.stackData );
+#pragma unroll
+		for ( uint32_t i = 0; i < MaxEntries; ++i )
+			lds[laneOffset + i * Stride] = DsSentinel;
+		__builtin_amdgcn_s_waitcnt( 0 );
+	}
+
+	HIPRT_DEVICE ~DSBvhStack() {}
+
+	HIPRT_DEVICE HIPRT_INLINE void reset() { resetState(); }
+
+	HIPRT_DEVICE HIPRT_INLINE uint32_t push8pop1( u32x8 data, uint32_t lastNode )
+	{
+		if ( data[0] == Inv && ( m_encodedAddr & ValidMask ) == 0 )
+			data[0] = DsBoundary;
+		u32x2 r		  = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_encodedAddr, lastNode, data, MaxEntries );
+		m_encodedAddr = r[1];
+		uint32_t node = r[0];
+		if ( node == DsSentinel || node == DsBoundary ) return Inv;
+		return node;
+	}
+
+	HIPRT_DEVICE __attribute__( ( noinline ) ) uint32_t pop()
+	{
+		if ( ( m_encodedAddr & ValidMask ) == 0 ) return Inv;
+		u32x8 allInvalid = { Inv, Inv, Inv, Inv, Inv, Inv, Inv, Inv };
+		u32x2 r			 = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_encodedAddr, Inv, allInvalid, MaxEntries );
+		m_encodedAddr	 = r[1];
+		uint32_t node	 = r[0];
+		if ( node == DsSentinel || node == DsBoundary ) return Inv;
+		return node;
+	}
+
+	HIPRT_DEVICE HIPRT_INLINE void push( uint32_t val )
+	{
+		uint32_t dsVal = ( val == Inv ) ? DsBoundary : val;
+		u32x8	 data  = { 0u, dsVal, Inv, Inv, Inv, Inv, Inv, Inv };
+		u32x2	 r	   = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_encodedAddr, Inv, data, MaxEntries );
+		m_encodedAddr  = r[1];
+	}
+
+	HIPRT_DEVICE __attribute__( ( noinline ) ) void pushBoundary()
+	{
+		u32x8 data	  = { 0u, DsBoundary, Inv, Inv, Inv, Inv, Inv, Inv };
+		u32x2 r		  = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_encodedAddr, Inv, data, MaxEntries );
+		m_encodedAddr = r[1];
+	}
+
+	HIPRT_DEVICE HIPRT_INLINE void resetState() { m_encodedAddr &= BaseAddrMask; }
+
+	HIPRT_DEVICE HIPRT_INLINE bool empty() const { return ( m_encodedAddr & ValidMask ) == 0; }
+
+	HIPRT_DEVICE HIPRT_INLINE uint32_t vacancy() const { return MaxEntries - ( m_encodedAddr & ValidMask ); }
+
+	HIPRT_DEVICE HIPRT_INLINE bool hasOverflowed() const { return m_encodedAddr & ( 1u << 30 ); }
+
+  private:
+	uint32_t m_encodedAddr;
+};
+#endif
+
 template <typename Stack, hiprtTraversalType TraversalType>
 class TraversalBase
 {
@@ -254,6 +339,7 @@ class TraversalBase
 		const hiprtRay& ray, Stack& stack, hiprtTraversalHint hint, void* payload, hiprtFuncTable funcTable, uint32_t rayType )
 		: m_ray( ray ), m_stack( stack ), m_payload( payload ), m_nodeIndex( RootIndex ), m_rayType( rayType ), m_hint( hint )
 	{
+		if constexpr ( hiprt::has_push8pop1<Stack>::value ) m_stack.resetState();
 		if ( funcTable != nullptr ) m_tableHeader = *reinterpret_cast<hiprtFuncTableHeader*>( funcTable );
 #if HIPRT_RTIP >= 11
 		packDescriptor( static_cast<uint32_t>( hint ), Rtip >= 31 );
@@ -391,23 +477,40 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testInternalNode(
 		{ m_descriptor.x, m_descriptor.y, m_descriptor.z, m_descriptor.w } );
 #endif
 
-	if ( m_stack.vacancy() < BranchingFactor - 1 )
+#if HIPRT_RTIP >= 31
+	if constexpr ( hiprt::has_push8pop1<Stack>::value )
 	{
-		m_state = hiprtTraversalStateStackOverflow;
-		return true;
+		using u32x8 = unsigned int __attribute__( ( ext_vector_type( 8 ) ) );
+		u32x8	 data	  = { result[0], result[1], result[2], result[3], result[4], result[5], result[6], result[7] };
+		uint32_t nextNode = m_stack.push8pop1( data, InvalidValue );
+		if ( nextNode != InvalidValue )
+		{
+			nodeIndex = nextNode;
+			return true;
+		}
+		return false;
 	}
+	else
+#endif
+	{
+		if ( m_stack.vacancy() < BranchingFactor - 1 )
+		{
+			m_state = hiprtTraversalStateStackOverflow;
+			return true;
+		}
 
 #pragma unroll
-	for ( uint32_t i = BranchingFactor - 1; i >= 1; --i )
-		if ( result[i] != InvalidValue ) m_stack.push( result[i] );
+		for ( uint32_t i = BranchingFactor - 1; i >= 1; --i )
+			if ( result[i] != InvalidValue ) m_stack.push( result[i] );
 
-	if ( result[0] != InvalidValue )
-	{
-		nodeIndex = result[0];
-		return true;
+		if ( result[0] != InvalidValue )
+		{
+			nodeIndex = result[0];
+			return true;
+		}
+
+		return false;
 	}
-
-	return false;
 }
 
 template <typename Stack, hiprtTraversalType TraversalType>
@@ -793,7 +896,10 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 	}
 	hiprtHit result;
 
-	if ( m_stack.empty() ) m_stack.push( InvalidValue );
+	if constexpr ( !hiprt::has_push8pop1<Stack>::value )
+	{
+		if ( m_stack.empty() ) m_stack.push( InvalidValue );
+	}
 
 	while ( m_nodeIndex != InvalidValue || m_leafIndex != InvalidValue )
 	{
@@ -1077,7 +1183,10 @@ HIPRT_DEVICE hiprtHit SceneTraversal<Stack, InstanceStack, TraversalType>::getNe
 
 	hiprtHit result;
 
-	if ( m_stack.empty() ) m_stack.push( InvalidValue );
+	if constexpr ( !hiprt::has_push8pop1<Stack>::value )
+	{
+		if ( m_stack.empty() ) m_stack.push( InvalidValue );
+	}
 
 	while ( m_nodeIndex != InvalidValue && m_state != hiprtTraversalStateStackOverflow )
 	{
@@ -1135,17 +1244,23 @@ HIPRT_DEVICE hiprtHit SceneTraversal<Stack, InstanceStack, TraversalType>::getNe
 				const uint32_t instanceAddr = getNodeAddr( m_nodeIndex );
 				if ( ( m_instanceNodes[instanceAddr].m_mask & m_mask ) && transformRay( m_nodeIndex, ray, invD ) )
 				{
-					if ( m_stack.vacancy() < 1 )
+					if constexpr ( !hiprt::has_push8pop1<Stack>::value )
 					{
-						m_state = hiprtTraversalStateStackOverflow;
-						continue;
+						if ( m_stack.vacancy() < 1 )
+						{
+							m_state = hiprtTraversalStateStackOverflow;
+							continue;
+						}
 					}
 
 					m_instanceIndex = m_nodeIndex;
 					instanceId()	= m_instanceNodes[instanceAddr].m_primIndex;
 
 					m_nodeIndex = RootIndex;
-					m_stack.push( InvalidValue );
+					if constexpr ( hiprt::has_push8pop1<Stack>::value )
+						m_stack.pushBoundary();
+					else
+						m_stack.push( InvalidValue );
 
 					if constexpr ( !is_same<InstanceStack, hiprtEmptyInstanceStack>::value )
 					{
@@ -1295,6 +1410,30 @@ class hiprtGlobalStack_impl
   private:
 	hiprt::GlobalStack<StackEntry, DynamicAssignment> m_stack;
 };
+
+#if HIPRT_RTIP >= 31
+class hiprtDSBvhStack_impl
+{
+  public:
+	HIPRT_DEVICE hiprtDSBvhStack_impl( hiprtDSBvhStackBuffer buf ) : m_stack( buf ) {}
+	~hiprtDSBvhStack_impl() = default;
+	HIPRT_DEVICE uint32_t pop() { return m_stack.pop(); }
+	HIPRT_DEVICE void	  push( uint32_t val ) { m_stack.push( val ); }
+	HIPRT_DEVICE uint32_t push8pop1( hiprt::DSBvhStack::u32x8 data, uint32_t lastNode )
+	{
+		return m_stack.push8pop1( data, lastNode );
+	}
+	HIPRT_DEVICE void	  pushBoundary() { m_stack.pushBoundary(); }
+	HIPRT_DEVICE void	  resetState() { m_stack.resetState(); }
+	HIPRT_DEVICE bool	  empty() const { return m_stack.empty(); }
+	HIPRT_DEVICE uint32_t vacancy() const { return m_stack.vacancy(); }
+	HIPRT_DEVICE bool	  hasOverflowed() const { return m_stack.hasOverflowed(); }
+	HIPRT_DEVICE void	  reset() { m_stack.reset(); }
+
+  private:
+	hiprt::DSBvhStack m_stack;
+};
+#endif
 
 template <hiprtPrimitiveNodeType PrimitiveNodeType, hiprtTraversalType TraversalType>
 class hiprtGeomTraversal_impl
@@ -1508,6 +1647,35 @@ HIPRT_DEVICE bool hiprtDynamicInstanceStack::empty() const { return m_impl->empt
 HIPRT_DEVICE uint32_t hiprtDynamicInstanceStack::vacancy() const { return m_impl->vacancy(); }
 
 HIPRT_DEVICE void hiprtDynamicInstanceStack::reset() { m_impl->reset(); }
+
+#if HIPRT_RTIP >= 31
+// hiprtDSBvhStack
+HIPRT_DEVICE
+hiprtDSBvhStack::hiprtDSBvhStack( hiprtDSBvhStackBuffer dsBvhStackBuffer ) : m_impl( dsBvhStackBuffer ) {}
+
+HIPRT_DEVICE hiprtDSBvhStack::~hiprtDSBvhStack() { m_impl->~hiprtDSBvhStack_impl(); }
+
+HIPRT_DEVICE uint32_t hiprtDSBvhStack::pop() { return m_impl->pop(); }
+
+HIPRT_DEVICE void hiprtDSBvhStack::push( uint32_t val ) { m_impl->push( val ); }
+
+HIPRT_DEVICE uint32_t hiprtDSBvhStack::push8pop1( u32x8 data, uint32_t lastNode )
+{
+	return m_impl->push8pop1( data, lastNode );
+}
+
+HIPRT_DEVICE void hiprtDSBvhStack::pushBoundary() { m_impl->pushBoundary(); }
+
+HIPRT_DEVICE void hiprtDSBvhStack::resetState() { m_impl->resetState(); }
+
+HIPRT_DEVICE bool hiprtDSBvhStack::empty() const { return m_impl->empty(); }
+
+HIPRT_DEVICE uint32_t hiprtDSBvhStack::vacancy() const { return m_impl->vacancy(); }
+
+HIPRT_DEVICE bool hiprtDSBvhStack::hasOverflowed() const { return m_impl->hasOverflowed(); }
+
+HIPRT_DEVICE void hiprtDSBvhStack::reset() { m_impl->reset(); }
+#endif
 
 // hiprtGeomTraversalClosest
 HIPRT_DEVICE hiprtGeomTraversalClosest::hiprtGeomTraversalClosest(
@@ -2190,3 +2358,21 @@ template class hiprtSceneTraversalClosestCustomStack<hiprtGlobalStack, hiprtDyna
 template class hiprtSceneTraversalAnyHitCustomStack<hiprtGlobalStack, hiprtDynamicInstanceStack>;
 template class hiprtSceneTraversalClosestCustomStack<hiprtDynamicStack, hiprtDynamicInstanceStack>;
 template class hiprtSceneTraversalAnyHitCustomStack<hiprtDynamicStack, hiprtDynamicInstanceStack>;
+
+#if HIPRT_RTIP >= 31
+template class hiprtGeomTraversalCustomStack_impl<hiprtDSBvhStack, hiprtTriangleNode, hiprtTraversalTerminateAtClosestHit>;
+template class hiprtGeomTraversalCustomStack_impl<hiprtDSBvhStack, hiprtCustomNode, hiprtTraversalTerminateAtClosestHit>;
+template class hiprtGeomTraversalCustomStack_impl<hiprtDSBvhStack, hiprtTriangleNode, hiprtTraversalTerminateAtAnyHit>;
+template class hiprtGeomTraversalCustomStack_impl<hiprtDSBvhStack, hiprtCustomNode, hiprtTraversalTerminateAtAnyHit>;
+
+template class hiprtSceneTraversalCustomStack_impl<hiprtDSBvhStack, hiprtEmptyInstanceStack, hiprtTraversalTerminateAtClosestHit>;
+template class hiprtSceneTraversalCustomStack_impl<hiprtDSBvhStack, hiprtEmptyInstanceStack, hiprtTraversalTerminateAtAnyHit>;
+
+template class hiprtGeomTraversalClosestCustomStack<hiprtDSBvhStack>;
+template class hiprtGeomCustomTraversalClosestCustomStack<hiprtDSBvhStack>;
+template class hiprtGeomTraversalAnyHitCustomStack<hiprtDSBvhStack>;
+template class hiprtGeomCustomTraversalAnyHitCustomStack<hiprtDSBvhStack>;
+
+template class hiprtSceneTraversalClosestCustomStack<hiprtDSBvhStack, hiprtEmptyInstanceStack>;
+template class hiprtSceneTraversalAnyHitCustomStack<hiprtDSBvhStack, hiprtEmptyInstanceStack>;
+#endif
