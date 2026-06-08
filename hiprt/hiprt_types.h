@@ -297,6 +297,16 @@ struct hiprtSharedStackBuffer
 	void*	 stackData;
 };
 
+/** \brief A header of the DS BVH stack buffer.
+ *
+ */
+struct hiprtDSBvhStackBuffer
+{
+	uint32_t stackEntries;
+	void*	 stackData;
+	uint32_t ldsBaseDword;
+};
+
 /** \brief Set of function names.
  *
  */
