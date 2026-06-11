@@ -184,6 +184,71 @@ extern "C" __global__ void MeshIntersectionKernel( hiprtGeometry geom, uint8_t* 
 	image[index * 4 + 3] = 255;
 }
 
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+// Same as MeshIntersectionKernel but traverses with the GFX12 hardware DS BVH8 stack.
+// Compiled only when the kernel is built with -DHIPRT_HW_BVH_STACK on a gfx12 target.
+extern "C" __global__ void MeshIntersectionHwStackKernel( hiprtGeometry geom, uint8_t* image, uint2 resolution )
+{
+	const uint32_t x	 = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t y	 = blockIdx.y * blockDim.y + threadIdx.y;
+	const uint32_t index = x + y * resolution.x;
+
+	hiprtRay	 ray;
+	const float3 o = { x / static_cast<float>( resolution.x ), y / static_cast<float>( resolution.y ), -1.0f };
+	const float3 d = { 0.0f, 0.0f, 1.0f };
+	ray.origin	   = o;
+	ray.direction  = d;
+
+	// 16x16 launch block => 8 wave32 groups. Reserve the per-block HW stack at LDS offset 0
+	// (the kernel's only __shared__ allocation) and keep it live for the DS instruction.
+	constexpr uint32_t StackEntries = 16;
+	constexpr uint32_t Wave32Groups = ( 16u * 16u + 31u ) / 32u;
+	__shared__ uint32_t bvhStack[Wave32Groups * StackEntries * 32u];
+	asm volatile( "" ::"r"( &bvhStack[0] ) : "memory" );
+
+	hiprt::GeomTraversalHwStack<hiprt::TriangleNode, hiprtTraversalTerminateAtClosestHit, StackEntries> tr(
+		geom, ray, /*stackBaseBytes=*/0u );
+	hiprtHit hit = tr.getNextHit();
+
+	image[index * 4 + 0] = hit.hasHit() ? ( static_cast<float>( x ) / resolution.x ) * 255 : 0;
+	image[index * 4 + 1] = hit.hasHit() ? ( static_cast<float>( y ) / resolution.y ) * 255 : 0;
+	image[index * 4 + 2] = 0;
+	image[index * 4 + 3] = 255;
+}
+
+// Same as SceneIntersectionSingleton but traverses the two-level (TLAS/BLAS) scene with the GFX12
+// hardware DS BVH8 stack via the per-level HwSceneStack adapter. Launch with an 8x8 block.
+extern "C" __global__ void SceneIntersectionSingletonHwStack( hiprtScene scene, uint8_t* image, uint2 resolution )
+{
+	const uint32_t x	 = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t y	 = blockIdx.y * blockDim.y + threadIdx.y;
+	const uint32_t index = x + y * resolution.x;
+
+	hiprtRay	 ray;
+	const float3 o = { x / static_cast<float>( resolution.x ) - 0.5f, y / static_cast<float>( resolution.y ) - 0.5f, -1.0f };
+	const float3 d = { 0.0f, 0.0f, 1.0f };
+	ray.origin	   = o;
+	ray.direction  = d;
+	ray.maxT	   = 1000.0f;
+
+	// 8x8 launch block => 2 wave32 groups. Reserve MaxLevels per-level rings at LDS offset 0.
+	constexpr uint32_t StackEntries = 16;
+	constexpr uint32_t MaxLevels	= 2;
+	constexpr uint32_t Wave32Groups = ( 8u * 8u + 31u ) / 32u;
+	__shared__ uint32_t bvhStack[MaxLevels * Wave32Groups * StackEntries * 32u];
+	asm volatile( "" ::"r"( &bvhStack[0] ) : "memory" );
+
+	hiprt::SceneTraversalHwStack<hiprtTraversalTerminateAtClosestHit, StackEntries, MaxLevels> tr(
+		scene, ray, /*stackBaseBytes=*/0u );
+	hiprtHit hit = tr.getNextHit();
+
+	image[index * 4 + 0] = hit.hasHit() ? ( static_cast<float>( x ) / resolution.x ) * 255 : 0;
+	image[index * 4 + 1] = hit.hasHit() ? ( static_cast<float>( y ) / resolution.y ) * 255 : 0;
+	image[index * 4 + 2] = 0;
+	image[index * 4 + 3] = 255;
+}
+#endif
+
 extern "C" __global__ void PairTrianglesKernel( hiprtScene scene, uint8_t* image, uint2 resolution )
 {
 	const uint32_t x	 = blockIdx.x * blockDim.x + threadIdx.x;

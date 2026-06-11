@@ -35,7 +35,6 @@
 
 ///
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, AoRayEmbreeHairball )
 {
 	constexpr bool	Timings	 = true;
@@ -58,9 +57,7 @@ TEST_F( PerformanceTestCases, AoRayEmbreeHairball )
 		AoRadius );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, AoRayHairball )
 {
 	constexpr bool	Timings	 = true;
@@ -83,9 +80,7 @@ TEST_F( PerformanceTestCases, AoRayHairball )
 		AoRadius );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, AoRayEmbreeBistro )
 {
 	constexpr bool	Timings	 = true;
@@ -108,9 +103,7 @@ TEST_F( PerformanceTestCases, AoRayEmbreeBistro )
 		AoRadius );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, AoRayTransformedBistro )
 {
 	constexpr bool	Timings	 = true;
@@ -139,9 +132,7 @@ TEST_F( PerformanceTestCases, AoRayTransformedBistro )
 		AoRadius );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, AoRayBistro )
 {
 	constexpr bool	Timings	 = true;
@@ -159,9 +150,7 @@ TEST_F( PerformanceTestCases, AoRayBistro )
 		"AoRayBistro.png", getRootDir() / "test/kernels/AoRayKernel.h", "AoRayKernel", "AoRayBistro.png", Timings, AoRadius );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, PrimaryRayBistro )
 {
 	constexpr uint32_t Option	  = VisualizeColor;
@@ -180,9 +169,47 @@ TEST_F( PerformanceTestCases, PrimaryRayBistro )
 		"PrimaryRayBistro.png", getRootDir() / "test/kernels/PrimaryRayKernel.h", kernelName, "PrimaryRayBistro.png", Timings );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
+// HW-stack counterpart of PrimaryRayBistro: same scene/camera, but the primary-ray kernel
+// traverses with the GFX12 hardware DS BVH8 stack. Prints the kernel time to compare against the
+// software-stack PrimaryRayBistro, and reports the pixel difference vs the same reference. NOTE:
+// Bistro's BLAS BVHs are deep, and this HW-stack path has no overflow->stackless fallback yet, so
+// rays whose traversal exceeds the 16-entry short stack can drop geometry; the reported pixel
+// difference quantifies that. gfx12 (RTIP 3.1) only.
+TEST_F( PerformanceTestCases, PrimaryRayBistroHwStack )
+{
+	oroDeviceProp props;
+	checkOro( oroGetDeviceProperties( &props, m_oroDevice ) );
+	const std::string arch = props.gcnArchName;
+	if ( arch.find( "gfx120" ) == std::string::npos && arch.find( "gfx125" ) == std::string::npos )
+	{
+		std::cout << "[ SKIPPED ] PrimaryRayBistroHwStack requires gfx12 (RTIP 3.1); device is " << arch << std::endl;
+		return;
+	}
+
+	constexpr uint32_t Option	  = VisualizeColor;
+	constexpr bool	   Timings	  = true;
+	const std::string  kernelName = "PrimaryRayKernel_" + std::to_string( Option );
+
+	Camera camera = createCamera<TestCasesType::TestBistro>();
+	setupScene(
+		camera,
+		getRootDir() / "test/common/meshes/lfs/bistro_full/Exterior/exterior.obj",
+		false,
+		std::nullopt,
+		hiprtBuildFlagBitPreferFastBuild,
+		Timings );
+	render(
+		"PrimaryRayBistroHwStack.png",
+		getRootDir() / "test/kernels/PrimaryRayKernel.h",
+		kernelName,
+		"PrimaryRayBistro.png",
+		Timings,
+		0.0f,
+		{ "-DHIPRT_HW_BVH_STACK" } );
+	deleteScene( m_scene );
+}
+
 TEST_F( PerformanceTestCases, BvhFastBistro )
 {
 	constexpr uint32_t Option	  = VisualizeColor;
@@ -201,9 +228,7 @@ TEST_F( PerformanceTestCases, BvhFastBistro )
 		"BvhFastBistro.png", getRootDir() / "test/kernels/PrimaryRayKernel.h", kernelName, "PrimaryRayBistro.png", Timings );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, BvhHighQBistro )
 {
 	constexpr uint32_t Option	  = VisualizeColor;
@@ -222,9 +247,7 @@ TEST_F( PerformanceTestCases, BvhHighQBistro )
 		"BvhHighQBistro.png", getRootDir() / "test/kernels/PrimaryRayKernel.h", kernelName, "PrimaryRayBistro.png", Timings );
 	deleteScene( m_scene );
 }
-#endif
 
-#ifndef HIPRT_PUBLIC_REPO
 TEST_F( PerformanceTestCases, BvhBalancedBistro )
 {
 	constexpr uint32_t Option	  = VisualizeColor;
@@ -247,7 +270,6 @@ TEST_F( PerformanceTestCases, BvhBalancedBistro )
 		getTimings );
 	deleteScene( m_scene );
 }
-#endif
 
 TEST_F( ObjTestCases, TranslateCornellBox )
 {
@@ -440,6 +462,36 @@ TEST_F( ObjTestCases, AoRayCornellBox )
 	deleteScene( m_scene );
 }
 
+// HW-stack counterpart of AoRayCornellBox: exercises the AoRayKernel HW-stack branch (both the
+// closest-hit primary and the any-hit AO traversals) on the shallow Cornell scene. Validates
+// against the same reference. gfx12 (RTIP 3.1) only.
+TEST_F( ObjTestCases, AoRayCornellBoxHwStack )
+{
+	oroDeviceProp props;
+	checkOro( oroGetDeviceProperties( &props, m_oroDevice ) );
+	const std::string arch = props.gcnArchName;
+	if ( arch.find( "gfx120" ) == std::string::npos && arch.find( "gfx125" ) == std::string::npos )
+	{
+		std::cout << "[ SKIPPED ] AoRayCornellBoxHwStack requires gfx12 (RTIP 3.1); device is " << arch << std::endl;
+		return;
+	}
+
+	constexpr bool	Timings	 = true;
+	constexpr float AoRadius = 1.4f;
+
+	Camera camera = createCamera<TestCasesType::TestCornellBox>();
+	setupScene( camera, getRootDir() / "test/common/meshes/cornellbox/cornellBox.obj" );
+	render(
+		"AoRayCornellBoxHwStack.png",
+		getRootDir() / "test/kernels/AoRayKernel.h",
+		"AoRayKernel",
+		"AoRayCornellBox.png",
+		Timings,
+		AoRadius,
+		{ "-DHIPRT_HW_BVH_STACK" } );
+	deleteScene( m_scene );
+}
+
 TEST_F( ObjTestCases, AoRayEmbreeCornellBox )
 {
 	constexpr bool	Timings	 = true;
@@ -471,6 +523,36 @@ TEST_F( ObjTestCases, PrimaryRayCornellBox )
 	setupScene( camera, getRootDir() / "test/common/meshes/cornellbox/cornellBox.obj" );
 	render(
 		"PrimaryRayCornellBox.png", getRootDir() / "test/kernels/PrimaryRayKernel.h", kernelName, "PrimaryRayCornellBox.png" );
+	deleteScene( m_scene );
+}
+
+// Same as PrimaryRayCornellBox but traverses the (multi-instance, shallow) scene with the GFX12
+// hardware DS BVH8 stack. Validates against the same reference: a match confirms the HwSceneStack
+// path works end-to-end through the production primary-ray kernel. gfx12 (RTIP 3.1) only.
+TEST_F( ObjTestCases, PrimaryRayCornellBoxHwStack )
+{
+	oroDeviceProp props;
+	checkOro( oroGetDeviceProperties( &props, m_oroDevice ) );
+	const std::string arch = props.gcnArchName;
+	if ( arch.find( "gfx120" ) == std::string::npos && arch.find( "gfx125" ) == std::string::npos )
+	{
+		std::cout << "[ SKIPPED ] PrimaryRayCornellBoxHwStack requires gfx12 (RTIP 3.1); device is " << arch << std::endl;
+		return;
+	}
+
+	constexpr uint32_t Option	  = VisualizeColor;
+	const std::string  kernelName = "PrimaryRayKernel_" + std::to_string( Option );
+
+	Camera camera = createCamera<TestCasesType::TestCornellBox>();
+	setupScene( camera, getRootDir() / "test/common/meshes/cornellbox/cornellBox.obj" );
+	render(
+		"PrimaryRayCornellBoxHwStack.png",
+		getRootDir() / "test/kernels/PrimaryRayKernel.h",
+		kernelName,
+		"PrimaryRayCornellBox.png",
+		false,
+		0.0f,
+		{ "-DHIPRT_HW_BVH_STACK" } );
 	deleteScene( m_scene );
 }
 
@@ -1069,6 +1151,73 @@ TEST_F( hiprtTest, MeshIntersection )
 	checkHiprt( hiprtDestroyContext( ctxt ) );
 }
 
+// Runs the same single-triangle intersection as MeshIntersection, but with the GFX12 hardware
+// DS BVH8 stack, and validates against the SAME reference image. A pixel-identical result is the
+// correctness check for the hardware-stack traversal path. gfx12 (RTIP 3.1) only.
+TEST_F( hiprtTest, MeshIntersectionHwStack )
+{
+	oroDeviceProp props;
+	checkOro( oroGetDeviceProperties( &props, m_oroDevice ) );
+	const std::string arch = props.gcnArchName;
+	if ( arch.find( "gfx120" ) == std::string::npos && arch.find( "gfx125" ) == std::string::npos )
+	{
+		std::cout << "[ SKIPPED ] MeshIntersectionHwStack requires gfx12 (RTIP 3.1); device is " << arch << std::endl;
+		return;
+	}
+
+	hiprtContext ctxt;
+	checkHiprt( hiprtCreateContext( HIPRT_API_VERSION, m_ctxtInput, ctxt ) );
+	checkHiprt( hiprtSetLogLevel( ctxt, hiprtLogLevelError | hiprtLogLevelWarn ) );
+
+	hiprtTriangleMeshPrimitive mesh;
+	mesh.triangleCount	= 1;
+	mesh.triangleStride = sizeof( uint3 );
+	malloc( reinterpret_cast<uint3*&>( mesh.triangleIndices ), mesh.triangleCount );
+	uint32_t idx[] = { 0, 1, 2 };
+	copyHtoD( reinterpret_cast<uint3*>( mesh.triangleIndices ), reinterpret_cast<uint3*>( idx ), mesh.triangleCount );
+
+	mesh.vertexCount  = 3;
+	mesh.vertexStride = sizeof( float3 );
+	malloc( reinterpret_cast<float3*&>( mesh.vertices ), mesh.vertexCount );
+	float3 v[] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.5f, 1.0f, 0.0f } };
+	copyHtoD( reinterpret_cast<float3*>( mesh.vertices ), v, mesh.vertexCount );
+
+	hiprtGeometryBuildInput geomInput;
+	geomInput.type					 = hiprtPrimitiveTypeTriangleMesh;
+	geomInput.primitive.triangleMesh = mesh;
+
+	size_t			  geomTempSize;
+	hiprtDevicePtr	  geomTemp;
+	hiprtBuildOptions options;
+	options.buildFlags = hiprtBuildFlagBitPreferFastBuild;
+	checkHiprt( hiprtGetGeometryBuildTemporaryBufferSize( ctxt, geomInput, options, geomTempSize ) );
+	malloc( reinterpret_cast<uint8_t*&>( geomTemp ), geomTempSize );
+
+	hiprtGeometry geom;
+	checkHiprt( hiprtCreateGeometry( ctxt, geomInput, options, geom ) );
+	checkHiprt( hiprtBuildGeometry( ctxt, hiprtBuildOperationBuild, geomInput, options, geomTemp, 0, geom ) );
+
+	// Force source JIT (not bitcode) so the -DHIPRT_HW_BVH_STACK define reaches the kernel.
+	oroFunction				 func;
+	std::vector<const char*> opts = { "-DHIPRT_HW_BVH_STACK" };
+	buildTraceKernel( ctxt, getRootDir() / "test/kernels/HiprtTestKernel.h", "MeshIntersectionHwStackKernel", func, opts );
+
+	uint8_t* dst;
+	malloc( dst, g_parsedArgs.m_ww * g_parsedArgs.m_wh * 4 );
+	uint2 res = { g_parsedArgs.m_ww, g_parsedArgs.m_wh };
+
+	void* args[] = { &geom, &dst, &res };
+	launchKernel( func, g_parsedArgs.m_ww, g_parsedArgs.m_wh, args );
+	validateAndWriteImage( "MeshIntersectionHwStack.png", dst, "MeshIntersection.png" );
+
+	free( mesh.triangleIndices );
+	free( mesh.vertices );
+	free( geomTemp );
+	free( dst );
+	checkHiprt( hiprtDestroyGeometry( ctxt, geom ) );
+	checkHiprt( hiprtDestroyContext( ctxt ) );
+}
+
 TEST_F( hiprtTest, MeshIntersectionNonIndexed )
 {
 	hiprtContext ctxt;
@@ -1469,6 +1618,116 @@ TEST_F( hiprtTest, SceneIntersectionSingleton )
 	void* args[] = { &scene, &dst, &res };
 	launchKernel( func, g_parsedArgs.m_ww, g_parsedArgs.m_wh, args );
 	validateAndWriteImage( "SceneIntersectionSingleton.png", dst, "SceneIntersectionSingleton.png" );
+
+	free( sceneInput.instances );
+	free( sceneInput.instanceFrames );
+	free( mesh.triangleIndices );
+	free( mesh.vertices );
+	free( sceneTemp );
+	free( geomTemp );
+	free( dst );
+	checkHiprt( hiprtDestroyGeometry( ctxt, geom ) );
+	checkHiprt( hiprtDestroyScene( ctxt, scene ) );
+	checkHiprt( hiprtDestroyContext( ctxt ) );
+}
+
+// Same single-instance (TLAS -> transformed BLAS) scene as SceneIntersectionSingleton, but
+// traversed with the GFX12 hardware DS BVH8 stack (HwSceneStack). Validates pixel-identical
+// against the same reference -- the correctness check for the two-level hardware-stack path.
+// gfx12 (RTIP 3.1) only; launched with an 8x8 block to match the kernel's per-level LDS reserve.
+TEST_F( hiprtTest, SceneIntersectionSingletonHwStack )
+{
+	oroDeviceProp props;
+	checkOro( oroGetDeviceProperties( &props, m_oroDevice ) );
+	const std::string arch = props.gcnArchName;
+	if ( arch.find( "gfx120" ) == std::string::npos && arch.find( "gfx125" ) == std::string::npos )
+	{
+		std::cout << "[ SKIPPED ] SceneIntersectionSingletonHwStack requires gfx12 (RTIP 3.1); device is " << arch << std::endl;
+		return;
+	}
+
+	hiprtContext ctxt;
+	checkHiprt( hiprtCreateContext( HIPRT_API_VERSION, m_ctxtInput, ctxt ) );
+	checkHiprt( hiprtSetLogLevel( ctxt, hiprtLogLevelError | hiprtLogLevelWarn ) );
+
+	hiprtTriangleMeshPrimitive mesh;
+	mesh.triangleCount	= 2;
+	mesh.triangleStride = sizeof( uint3 );
+	malloc( reinterpret_cast<uint3*&>( mesh.triangleIndices ), mesh.triangleCount );
+	uint32_t idx[] = { 0, 1, 2, 3, 4, 5 };
+	copyHtoD( reinterpret_cast<uint3*>( mesh.triangleIndices ), reinterpret_cast<uint3*>( idx ), mesh.triangleCount );
+
+	mesh.vertexCount  = 6;
+	mesh.vertexStride = sizeof( float3 );
+	malloc( reinterpret_cast<float3*&>( mesh.vertices ), mesh.vertexCount );
+
+	constexpr float Scale = 0.5f;
+	float3			v[]	  = {
+		   { 0.5f, Scale, 0.0f },
+		   { 0.5f + Scale * 0.86f, -Scale * 0.5f, 0.0f },
+		   { 0.5f - Scale * 0.86f, -Scale * 0.5f, 0.0f },
+		   { -0.5f, Scale, 0.0f },
+		   { -0.5f + Scale * 0.86f, -Scale * 0.5f, 0.0f },
+		   { -0.5f - Scale * 0.86f, -Scale * 0.5f, 0.0f } };
+	copyHtoD( reinterpret_cast<float3*>( mesh.vertices ), v, mesh.vertexCount );
+
+	hiprtGeometryBuildInput geomInput;
+	geomInput.type					 = hiprtPrimitiveTypeTriangleMesh;
+	geomInput.primitive.triangleMesh = mesh;
+
+	size_t			  geomTempSize;
+	hiprtDevicePtr	  geomTemp;
+	hiprtBuildOptions options;
+	options.buildFlags = hiprtBuildFlagBitPreferFastBuild;
+	checkHiprt( hiprtGetGeometryBuildTemporaryBufferSize( ctxt, geomInput, options, geomTempSize ) );
+	malloc( reinterpret_cast<uint8_t*&>( geomTemp ), geomTempSize );
+
+	hiprtGeometry geom;
+	checkHiprt( hiprtCreateGeometry( ctxt, geomInput, options, geom ) );
+	checkHiprt( hiprtBuildGeometry( ctxt, hiprtBuildOperationBuild, geomInput, options, geomTemp, 0, geom ) );
+
+	hiprtScene			 scene;
+	hiprtDevicePtr		 sceneTemp;
+	hiprtSceneBuildInput sceneInput;
+
+	hiprtInstance instance;
+	instance.type	  = hiprtInstanceTypeGeometry;
+	instance.geometry = geom;
+
+	sceneInput.instanceCount			= 1;
+	sceneInput.instanceMasks			= nullptr;
+	sceneInput.instanceTransformHeaders = nullptr;
+	malloc( reinterpret_cast<hiprtInstance*&>( sceneInput.instances ), sceneInput.instanceCount );
+	copyHtoD( reinterpret_cast<hiprtInstance*>( sceneInput.instances ), &instance, sceneInput.instanceCount );
+
+	hiprtFrameSRT frame;
+	frame.translation	  = { 0.0f, 0.0f, 0.0f };
+	frame.scale			  = { 0.5f, 0.5f, 0.5f };
+	frame.rotation		  = { 0.0f, 0.0f, 1.0f, 0.0f };
+	sceneInput.frameCount = 1;
+	malloc( reinterpret_cast<hiprtFrameSRT*&>( sceneInput.instanceFrames ), 1 );
+	copyHtoD( reinterpret_cast<hiprtFrameSRT*>( sceneInput.instanceFrames ), &frame, 1 );
+
+	size_t sceneTempSize;
+	checkHiprt( hiprtGetSceneBuildTemporaryBufferSize( ctxt, sceneInput, options, sceneTempSize ) );
+	malloc( reinterpret_cast<uint8_t*&>( sceneTemp ), sceneTempSize );
+
+	checkHiprt( hiprtCreateScene( ctxt, sceneInput, options, scene ) );
+	checkHiprt( hiprtBuildScene( ctxt, hiprtBuildOperationBuild, sceneInput, options, sceneTemp, 0, scene ) );
+
+	// Force source JIT (not bitcode) so -DHIPRT_HW_BVH_STACK reaches the kernel.
+	oroFunction				 func;
+	std::vector<const char*> opts = { "-DHIPRT_HW_BVH_STACK" };
+	buildTraceKernel(
+		ctxt, getRootDir() / "test/kernels/HiprtTestKernel.h", "SceneIntersectionSingletonHwStack", func, opts );
+
+	uint8_t* dst;
+	malloc( dst, g_parsedArgs.m_ww * g_parsedArgs.m_wh * 4 );
+	uint2 res = { g_parsedArgs.m_ww, g_parsedArgs.m_wh };
+
+	void* args[] = { &scene, &dst, &res };
+	launchKernel( func, g_parsedArgs.m_ww, g_parsedArgs.m_wh, 8, 8, args );
+	validateAndWriteImage( "SceneIntersectionSingletonHwStack.png", dst, "SceneIntersectionSingleton.png" );
 
 	free( sceneInput.instances );
 	free( sceneInput.instanceFrames );

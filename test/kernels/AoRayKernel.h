@@ -67,18 +67,33 @@ extern "C" __global__ void __launch_bounds__( 64 ) AoRayKernel(
 	float3 diffuseColor = hiprt::make_float3( 1.0f );
 	float  ao			= 0.0f;
 
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+	// GFX12 hardware DS BVH8 stack (opt-in). One TLAS + per-instance BLAS => 2 levels. The
+	// per-level rings are reserved once and reused by each traversal below (they do not overlap
+	// in time). See documentation/perf/stack.md.
+	constexpr uint32_t	HwStackEntries = 16;
+	constexpr uint32_t	HwMaxLevels	   = 2;
+	constexpr uint32_t	HwWave32Groups = ( BLOCK_SIZE + 31u ) / 32u;
+	__shared__ uint32_t bvhStack[HwMaxLevels * HwWave32Groups * HwStackEntries * 32u];
+	asm volatile( "" ::"r"( &bvhStack[0] ) : "memory" );
+#else
 	__shared__ uint32_t	   sharedStackCache[SHARED_STACK_SIZE * BLOCK_SIZE];
 	hiprtSharedStackBuffer sharedStackBuffer{ SHARED_STACK_SIZE, sharedStackCache };
 
 	Stack		  stack( globalStackBuffer, sharedStackBuffer );
 	InstanceStack instanceStack;
+#endif
 
 	for ( uint32_t p = 0; p < Spp; p++ )
 	{
 		uint32_t seed = tea<16>( x + y * resolution.x, p ).x;
 
-		hiprtRay													ray = generateRay( x, y, resolution, camera, seed, true );
+		hiprtRay ray = generateRay( x, y, resolution, camera, seed, true );
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+		hiprt::SceneTraversalHwStack<hiprtTraversalTerminateAtClosestHit, HwStackEntries, HwMaxLevels> tr( scene, ray, 0u );
+#else
 		hiprtSceneTraversalClosestCustomStack<Stack, InstanceStack> tr( scene, ray, stack, instanceStack );
+#endif
 		{
 			hiprtHit hit = tr.getNextHit();
 
@@ -103,8 +118,13 @@ extern "C" __global__ void __launch_bounds__( 64 ) AoRayKernel(
 					for ( uint32_t i = 0; i < AoSamples; i++ )
 					{
 						aoRay.direction = sampleHemisphereCosine( Ng, seed );
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+						hiprt::SceneTraversalHwStack<hiprtTraversalTerminateAtAnyHit, HwStackEntries, HwMaxLevels> tr(
+							scene, aoRay, 0u, hiprtFullRayMask, hiprtTraversalHintDefault, nullptr, table );
+#else
 						hiprtSceneTraversalAnyHitCustomStack<Stack, InstanceStack> tr(
 							scene, aoRay, stack, instanceStack, hiprtFullRayMask, hiprtTraversalHintDefault, nullptr, table );
+#endif
 						aoHit = tr.getNextHit();
 						ao += !aoHit.hasHit() ? 1.0f : 0.0f;
 					}

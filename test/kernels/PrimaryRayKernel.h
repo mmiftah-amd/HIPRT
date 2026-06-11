@@ -123,14 +123,26 @@ __device__ void PrimaryRayKernel(
 
 	uint32_t seed = tea<16>( x + y * resolution.x, 0 ).x;
 
+	hiprtRay ray = generateRay( x, y, resolution, camera, seed, false );
+
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+	// GFX12 hardware DS BVH8 stack (opt-in). One TLAS + per-instance BLAS => 2 levels. The OBJ
+	// scenes are built from geometry instances, so HwSceneStack with MaxLevels=2 is sufficient.
+	constexpr uint32_t	HwStackEntries = 16;
+	constexpr uint32_t	HwMaxLevels	   = 2;
+	constexpr uint32_t	HwWave32Groups = ( BLOCK_SIZE + 31u ) / 32u;
+	__shared__ uint32_t bvhStack[HwMaxLevels * HwWave32Groups * HwStackEntries * 32u];
+	asm volatile( "" ::"r"( &bvhStack[0] ) : "memory" );
+	hiprt::SceneTraversalHwStack<hiprtTraversalTerminateAtClosestHit, HwStackEntries, HwMaxLevels> tr( scene, ray, 0u );
+#else
 	__shared__ uint32_t	   sharedStackCache[SHARED_STACK_SIZE * BLOCK_SIZE];
 	hiprtSharedStackBuffer sharedStackBuffer{ SHARED_STACK_SIZE, sharedStackCache };
 
 	Stack		  stack( globalStackBuffer, sharedStackBuffer );
 	InstanceStack instanceStack;
 
-	hiprtRay													ray = generateRay( x, y, resolution, camera, seed, false );
 	hiprtSceneTraversalClosestCustomStack<Stack, InstanceStack> tr( scene, ray, stack, instanceStack );
+#endif
 	{
 		hiprtHit hit = tr.getNextHit();
 		uint3	 color{};

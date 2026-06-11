@@ -1500,7 +1500,8 @@ void ObjTestCases::render(
 	const std::string&					 funcName,
 	std::optional<std::filesystem::path> refFilename,
 	bool								 time,
-	float								 aoRadius )
+	float								 aoRadius,
+	const std::vector<const char*>&		 extraOpts )
 {
 	uint8_t* dst;
 	malloc( dst, g_parsedArgs.m_ww * g_parsedArgs.m_wh * 4 );
@@ -1518,6 +1519,8 @@ void ObjTestCases::render(
 	std::vector<const char*> opts;
 	opts.push_back( blockSizeDef.c_str() );
 	opts.push_back( sharedStackSizeDef.c_str() );
+	for ( const char* o : extraOpts )
+		opts.push_back( o );
 	// opts.push_back( "-G" );
 
 	hiprtGlobalStackBufferInput stackBufferInput{

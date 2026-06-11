@@ -246,6 +246,231 @@ HIPRT_DEVICE HIPRT_INLINE void GlobalStack<StackEntry, DynamicAssignment>::reset
 	m_sharedCount = 0u;
 }
 
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+// ------------------------------------------------------------------------------------------------
+// GFX12 (RTIP 3.1) hardware DS BVH8 stack.
+//
+// This replaces the software push/select/pop around image_bvh8_intersect_ray with the hardware
+// ds_bvh_stack_push8_pop1 instruction, which pushes the sorted children and returns the next node
+// in a single LDS operation. See documentation/perf/stack.md.
+//
+// The encoding (base << 15), the return-component order (next node = .x, encoded stack pointer
+// = .y), and the child slicing ([0..7] of the 10-wide intersect result) were all verified by
+// compiling for gfx1200 and inspecting the emitted ds_bvh_stack_push8_pop1_rtn_b32 instruction.
+//
+// Validation status / limitations (opt-in only, not the default path):
+//   - Verified: encoding, return order, type compatibility, instruction emission (compile-time).
+//   - Geometry (single-BVH) traversal validated pixel-identical on gfx1201 (HwBvhStack).
+//   - Scene (two-level TLAS/BLAS) traversal is provided via the HwSceneStack adapter, which backs
+//     HIPRT's per-level software instance handling with one hardware ring per descent level (it
+//     does NOT use the hardware's native has_tlas / blas_to_tlas single-ring transition tracking;
+//     that needs a unified address space HIPRT does not use). It supports one level of instancing
+//     (TLAS + BLAS), i.e. the geometry-instance scenes the OBJ tests build.
+//   - The short stack is a fixed-size LDS ring. This integration does NOT implement the
+//     overflow -> stackless fallback, so a level is correct only while its own traversal depth
+//     stays within StackEntries. Deep BVHs need the fallback (last_node_ptr + has_overflowed).
+//     See stack.md.
+// ------------------------------------------------------------------------------------------------
+
+typedef uint32_t HwU32x2 __attribute__( ( ext_vector_type( 2 ) ) );
+typedef uint32_t HwU32x8 __attribute__( ( ext_vector_type( 8 ) ) );
+
+// Hardware "stack empty" return value (Mesa: BVH_STACK_TERMINAL_NODE). Distinct from
+// InvalidValue (0xffffffff); we map it to InvalidValue at the boundary so the existing
+// node predicates / loop termination work unchanged.
+static constexpr uint32_t BvhStackTerminalNode = 0xfffffffeu;
+
+template <uint32_t StackEntries>
+HIPRT_DEVICE HIPRT_INLINE uint32_t encodeGfx12BvhStack( uint32_t stackBaseBytes )
+{
+	const uint32_t localId		 = threadIdx.x + blockDim.x * ( threadIdx.y + blockDim.y * threadIdx.z );
+	const uint32_t wave32LaneId	 = localId & 31u;
+	const uint32_t wave32GroupId = localId >> 5;
+	const uint32_t laneStackBaseDword =
+		( stackBaseBytes >> 2 ) + wave32GroupId * StackEntries * 32u + wave32LaneId;
+	return laneStackBaseDword << 15;
+}
+
+// Per-lane encoded stack base for a given descent level. Each level gets its own LDS sub-region
+// so a parent level's ring is preserved while a child level (a BLAS, or a nested scene) is being
+// traversed. wave32Groups is ceil(blockSize / 32) and is the per-level stride in 32-dword units.
+// The reserved LDS region must hold MaxLevels * wave32Groups * StackEntries * 32 dwords.
+HIPRT_DEVICE HIPRT_INLINE uint32_t
+encodeGfx12BvhStackLevel( uint32_t stackBaseBytes, uint32_t stackEntries, uint32_t level, uint32_t wave32Groups )
+{
+	const uint32_t localId		 = threadIdx.x + blockDim.x * ( threadIdx.y + blockDim.y * threadIdx.z );
+	const uint32_t wave32LaneId	 = localId & 31u;
+	const uint32_t wave32GroupId = localId >> 5;
+	const uint32_t laneStackBaseDword =
+		( stackBaseBytes >> 2 ) + ( level * wave32Groups + wave32GroupId ) * stackEntries * 32u + wave32LaneId;
+	return laneStackBaseDword << 15;
+}
+
+template <uint32_t StackEntries = 16>
+class HwBvhStack
+{
+  public:
+	// stackBaseBytes is the LDS byte offset of the per-block stack region (0 when it is the
+	// kernel's only/first __shared__ allocation). The caller must reserve that LDS region and
+	// keep it live; see GeomTraversalHwStack and stack.md. A byte offset is taken rather than a
+	// __shared__ pointer on purpose: casting a shared pointer to an integer can fold in the LDS
+	// aperture base, which would corrupt the encoded stack base.
+	HIPRT_DEVICE HwBvhStack( uint32_t stackBaseBytes = 0u )
+		: m_stackAddr( encodeGfx12BvhStack<StackEntries>( stackBaseBytes ) ), m_lastNode( InvalidValue )
+	{
+	}
+
+	// Fused push/pop: push the (up to) 8 sorted children and return the next node to visit.
+	HIPRT_DEVICE HIPRT_INLINE uint32_t pushPop( const HwU32x8& children )
+	{
+		HwU32x2 rtn = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_stackAddr, m_lastNode, children, StackEntries );
+		m_stackAddr			= rtn.y; // verified: in-out encoded stack pointer is component .y
+		const uint32_t next = rtn.x; // verified: next node is component .x
+		m_lastNode			= InvalidValue; // TODO(hw): parent-pointer dedup / stackless fallback
+		return next == BvhStackTerminalNode ? InvalidValue : next;
+	}
+
+	// Pure pop: no children to push, just retrieve the next node from the stack.
+	HIPRT_DEVICE HIPRT_INLINE uint32_t pop()
+	{
+		const HwU32x8 none = { InvalidValue, InvalidValue, InvalidValue, InvalidValue,
+							   InvalidValue, InvalidValue, InvalidValue, InvalidValue };
+		return pushPop( none );
+	}
+
+	// Provided for interface compatibility; the hardware ring is self-managing.
+	HIPRT_DEVICE HIPRT_INLINE bool	   empty() const { return false; }
+	HIPRT_DEVICE HIPRT_INLINE uint32_t vacancy() const { return StackEntries; }
+	HIPRT_DEVICE HIPRT_INLINE void	   reset() { m_lastNode = InvalidValue; }
+
+  private:
+	uint32_t m_stackAddr;
+	uint32_t m_lastNode;
+};
+
+// Multi-level adapter that backs HIPRT's sentinel-based scene stack with per-level hardware DS
+// rings, so the two-level (TLAS/BLAS) scene traversal can use the hardware stack without changing
+// SceneTraversal::getNextHit. It maps the software single-stack semantics onto the hardware:
+//   - push(InvalidValue) -> descend one BVH level. HIPRT pushes exactly this sentinel at every
+//     instance descent (getNextHit), and never pushes any other value onto the scene stack.
+//   - pop()              -> pop the current level's ring; on a local terminal, emulate the
+//     boundary sentinel by returning InvalidValue once and stepping back to the parent level
+//     (or, at level 0, marking the whole traversal done).
+//   - testInternalNode fuses push/pop via pushPop() on the current level's ring.
+//
+// This relies only on the validated single-level DS-stack behaviour plus HIPRT's existing
+// (correct) software instance handling (ray transform, instance ids, leaf tests).
+//
+// MaxLevels must be >= deepest instance nesting + 1 (TLAS = level 0). A scene of geometry
+// instances (one TLAS + one BLAS) needs 2; nested-scene instances need up to MaxInstanceLevels+1.
+//
+// Overflow: each level's ring is a fixed StackEntries-deep short stack with NO stackless fallback
+// yet, so a level is correct only while its own traversal depth stays within StackEntries. Deep
+// BVHs need the overflow path (last_node_ptr + has_overflowed). See stack.md. Until that exists,
+// overflow does not merely drop geometry -- it can make traversal CYCLE (the ring wraps and clobbers
+// the entries that record where to go next, with no last-node de-dup to break the cycle), which
+// would HANG the GPU. MaxSteps is a hard per-ray safety bound that force-terminates such a ray so
+// the kernel can never hang; a ray that hits it is wrong (dropped/duplicated geometry) but bounded.
+// It is set far above any non-overflowing traversal, so correct shallow scenes are unaffected.
+template <uint32_t StackEntries = 16, uint32_t MaxLevels = 2>
+class HwSceneStack
+{
+  public:
+	static constexpr uint32_t MaxSteps = 100000u;
+
+	HIPRT_DEVICE HwSceneStack( uint32_t stackBaseBytes = 0u )
+		: m_baseBytes( stackBaseBytes ), m_wave32Groups( ( blockDim.x * blockDim.y * blockDim.z + 31u ) >> 5 ), m_level( 0u ),
+		  m_lastNode( InvalidValue ), m_steps( 0u ), m_done( false )
+	{
+		m_stackAddr[0] = encodeGfx12BvhStackLevel( m_baseBytes, StackEntries, 0u, m_wave32Groups );
+	}
+
+	// Fused push/pop on the current level's ring (used by testInternalNode).
+	HIPRT_DEVICE HIPRT_INLINE uint32_t pushPop( const HwU32x8& children )
+	{
+		if ( m_steps++ >= MaxSteps ) // safety bound: a non-terminating (overflow-cycling) ray
+		{
+			m_done = true;
+			return InvalidValue;
+		}
+		HwU32x2 rtn = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_stackAddr[m_level], m_lastNode, children, StackEntries );
+		m_stackAddr[m_level] = rtn.y;
+		m_lastNode			 = InvalidValue;
+		return rtn.x == BvhStackTerminalNode ? InvalidValue : rtn.x;
+	}
+
+	// HIPRT only ever pushes the InvalidValue boundary sentinel onto the scene stack; treat it as
+	// descending into a child BVH level (the value itself is unused).
+	HIPRT_DEVICE HIPRT_INLINE void push( uint32_t )
+	{
+		if ( m_level + 1u < MaxLevels ) ++m_level;
+		m_stackAddr[m_level] = encodeGfx12BvhStackLevel( m_baseBytes, StackEntries, m_level, m_wave32Groups );
+		m_lastNode			 = InvalidValue;
+	}
+
+	HIPRT_DEVICE HIPRT_INLINE uint32_t pop()
+	{
+		if ( m_steps++ >= MaxSteps ) // safety bound (see pushPop / MaxSteps)
+		{
+			m_done = true;
+			return InvalidValue;
+		}
+		const HwU32x8 none = { InvalidValue, InvalidValue, InvalidValue, InvalidValue,
+							   InvalidValue, InvalidValue, InvalidValue, InvalidValue };
+		HwU32x2		  rtn  = __builtin_amdgcn_ds_bvh_stack_push8_pop1_rtn( m_stackAddr[m_level], m_lastNode, none, StackEntries );
+		m_stackAddr[m_level] = rtn.y;
+		m_lastNode			 = InvalidValue;
+		if ( rtn.x != BvhStackTerminalNode ) return rtn.x; // a real node on the current level
+		if ( m_level == 0u )							   // level 0 drained: whole traversal is done
+		{
+			m_done = true;
+			return InvalidValue;
+		}
+		--m_level;			   // step back to the parent level
+		return InvalidValue;   // emulate the boundary sentinel so getNextHit restores the parent ray
+	}
+
+	// empty() is consulted (a) at traversal start, where it must be false so getNextHit does NOT
+	// push its bottom sentinel (our level-0 ring is the bottom), and (b) in the pop-back loop,
+	// where it must become true once level 0 drains so traversal terminates.
+	HIPRT_DEVICE HIPRT_INLINE bool	   empty() const { return m_done; }
+	HIPRT_DEVICE HIPRT_INLINE uint32_t vacancy() const { return StackEntries; } // ring self-manages
+	HIPRT_DEVICE HIPRT_INLINE void	   reset()
+	{
+		m_level		   = 0u;
+		m_lastNode	   = InvalidValue;
+		m_steps		   = 0u;
+		m_done		   = false;
+		m_stackAddr[0] = encodeGfx12BvhStackLevel( m_baseBytes, StackEntries, 0u, m_wave32Groups );
+	}
+
+  private:
+	uint32_t m_stackAddr[MaxLevels];
+	uint32_t m_baseBytes;
+	uint32_t m_wave32Groups;
+	uint32_t m_level;
+	uint32_t m_lastNode;
+	uint32_t m_steps;
+	bool	 m_done;
+};
+
+template <typename S>
+struct IsHwStack
+{
+	static constexpr bool value = false;
+};
+template <uint32_t N>
+struct IsHwStack<HwBvhStack<N>>
+{
+	static constexpr bool value = true;
+};
+template <uint32_t N, uint32_t L>
+struct IsHwStack<HwSceneStack<N, L>>
+{
+	static constexpr bool value = true;
+};
+#endif
+
 template <typename Stack, hiprtTraversalType TraversalType>
 class TraversalBase
 {
@@ -391,23 +616,40 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testInternalNode(
 		{ m_descriptor.x, m_descriptor.y, m_descriptor.z, m_descriptor.w } );
 #endif
 
-	if ( m_stack.vacancy() < BranchingFactor - 1 )
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+	if constexpr ( IsHwStack<Stack>::value )
 	{
-		m_state = hiprtTraversalStateStackOverflow;
-		return true;
+		// Fuse the push/select/pop into the hardware DS stack instruction. The 8 sorted children
+		// are components [0..7] of the 10-wide image_bvh8_intersect_ray result.
+		const HwU32x8 children = __builtin_shufflevector( result, result, 0, 1, 2, 3, 4, 5, 6, 7 );
+		nodeIndex			   = m_stack.pushPop( children );
+		// Return false when this level's ring is locally empty (nodeIndex == InvalidValue) so the
+		// caller falls through to its pop-back path: for the single-level geometry stack that ends
+		// traversal; for the multi-level scene stack pop() steps back to the parent level. Returning
+		// a valid next node short-circuits to processing it directly.
+		return nodeIndex != InvalidValue;
 	}
+	else
+#endif
+	{
+		if ( m_stack.vacancy() < BranchingFactor - 1 )
+		{
+			m_state = hiprtTraversalStateStackOverflow;
+			return true;
+		}
 
 #pragma unroll
-	for ( uint32_t i = BranchingFactor - 1; i >= 1; --i )
-		if ( result[i] != InvalidValue ) m_stack.push( result[i] );
+		for ( uint32_t i = BranchingFactor - 1; i >= 1; --i )
+			if ( result[i] != InvalidValue ) m_stack.push( result[i] );
 
-	if ( result[0] != InvalidValue )
-	{
-		nodeIndex = result[0];
-		return true;
+		if ( result[0] != InvalidValue )
+		{
+			nodeIndex = result[0];
+			return true;
+		}
+
+		return false;
 	}
-
-	return false;
 }
 
 template <typename Stack, hiprtTraversalType TraversalType>
@@ -793,7 +1035,12 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 	}
 	hiprtHit result;
 
-	if ( m_stack.empty() ) m_stack.push( InvalidValue );
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+	if constexpr ( !IsHwStack<Stack>::value )
+#endif
+		// Software stacks use an InvalidValue sentinel at the bottom to terminate; the hardware
+		// ring self-terminates by returning BvhStackTerminalNode (mapped to InvalidValue).
+		if ( m_stack.empty() ) m_stack.push( InvalidValue );
 
 	while ( m_nodeIndex != InvalidValue || m_leafIndex != InvalidValue )
 	{
@@ -1229,6 +1476,40 @@ class GeomTraversalPrivateStack
 	GeomTraversal<Stack, PrimitiveNode, TraversalType> m_traversal;
 };
 
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+// Geometry traversal backed by the GFX12 hardware DS BVH8 stack (opt-in; see HwBvhStack).
+// The caller must reserve a per-block __shared__ region of at least
+// (align_up(blockSize, 32) / 32) * StackEntries * 32 uint32_t and keep it live (e.g. with an
+// inline-asm reference). stackBaseBytes is that region's LDS byte offset (0 when it is the
+// kernel's only __shared__ allocation).
+template <typename PrimitiveNode, hiprtTraversalType TraversalType, uint32_t StackEntries = 16>
+class GeomTraversalHwStack
+{
+  public:
+	using Stack = HwBvhStack<StackEntries>;
+
+	HIPRT_DEVICE GeomTraversalHwStack(
+		hiprtGeometry	   geom,
+		const hiprtRay&	   ray,
+		uint32_t		   stackBaseBytes = 0u,
+		hiprtTraversalHint hint			  = hiprtTraversalHintDefault,
+		void*			   payload		  = nullptr,
+		hiprtFuncTable	   funcTable	  = nullptr,
+		uint32_t		   rayType		  = 0 )
+		: m_stack( stackBaseBytes ), m_traversal( geom, ray, m_stack, hint, payload, funcTable, rayType )
+	{
+	}
+
+	HIPRT_DEVICE hiprtHit getNextHit() { return m_traversal.getNextHit(); }
+
+	HIPRT_DEVICE hiprtTraversalState getCurrentState() { return m_traversal.getCurrentState(); }
+
+  private:
+	Stack											   m_stack;
+	GeomTraversal<Stack, PrimitiveNode, TraversalType> m_traversal;
+};
+#endif
+
 template <hiprtTraversalType TraversalType>
 class SceneTraversalPrivateStack
 {
@@ -1258,6 +1539,46 @@ class SceneTraversalPrivateStack
 	InstanceStack										m_instanceStack;
 	SceneTraversal<Stack, InstanceStack, TraversalType> m_traversal;
 };
+
+#if defined( HIPRT_HW_BVH_STACK ) && HIPRT_RTIP >= 31
+// Scene (two-level TLAS/BLAS) traversal backed by the GFX12 hardware DS BVH8 stack (opt-in).
+// Uses an empty instance stack, so it supports a single level of instancing (one TLAS + per-
+// instance BLAS) -- the layout the OBJ test/perf scenes build (geometry instances). The caller
+// must reserve a per-block __shared__ region of at least
+// MaxLevels * (align_up(blockSize, 32) / 32) * StackEntries * 32 uint32_t and keep it live;
+// stackBaseBytes is that region's LDS byte offset (0 when it is the kernel's only allocation).
+template <hiprtTraversalType TraversalType, uint32_t StackEntries = 16, uint32_t MaxLevels = 2>
+class SceneTraversalHwStack
+{
+  public:
+	using Stack			= HwSceneStack<StackEntries, MaxLevels>;
+	using InstanceStack = hiprtEmptyInstanceStack;
+
+	HIPRT_DEVICE SceneTraversalHwStack(
+		hiprtScene		   scene,
+		const hiprtRay&	   ray,
+		uint32_t		   stackBaseBytes = 0u,
+		hiprtRayMask	   mask			  = hiprtFullRayMask,
+		hiprtTraversalHint hint			  = hiprtTraversalHintDefault,
+		void*			   payload		  = nullptr,
+		hiprtFuncTable	   funcTable	  = nullptr,
+		uint32_t		   rayType		  = 0,
+		float			   time			  = 0.0f )
+		: m_stack( stackBaseBytes ),
+		  m_traversal( scene, ray, m_stack, m_instanceStack, mask, hint, payload, funcTable, rayType, time )
+	{
+	}
+
+	HIPRT_DEVICE hiprtHit getNextHit() { return m_traversal.getNextHit(); }
+
+	HIPRT_DEVICE hiprtTraversalState getCurrentState() { return m_traversal.getCurrentState(); }
+
+  private:
+	Stack												m_stack;
+	InstanceStack										m_instanceStack;
+	SceneTraversal<Stack, InstanceStack, TraversalType> m_traversal;
+};
+#endif
 } // namespace hiprt
 
 // Impl classes

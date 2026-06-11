@@ -310,7 +310,8 @@ class ObjTestCases : public hiprtTest
 		const std::string&					 funcName	 = "PrimaryRayKernel",
 		std::optional<std::filesystem::path> refFilename = std::nullopt,
 		bool								 time		 = false,
-		float								 aoRadius	 = 0.0f );
+		float								 aoRadius	 = 0.0f,
+		const std::vector<const char*>&		 extraOpts	 = {} );
 
   public:
 	SceneData m_scene;
